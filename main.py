@@ -57,6 +57,7 @@ import argparse
 import csv
 import logging
 import importlib.util
+import importlib.util
 import os
 import sys
 import datetime
@@ -65,11 +66,37 @@ import arcpy
 # Resolve project modules from the same directory as this script first.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+# Resolve project modules from the same directory as this script first.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
 from designatedlands import DesignatedLands, log_arcpy_messages, set_log_level
 from create_cha import prepare_cha   # <-- import CHA script (retry + fallback, no AOI)
-from intersect_area_calc import run_cha_intersection
+from intersect_area_calc import run_cha_intersection, run_cha_unprotected_summary
 from date_filter import run_report
 from gdb_utils import ensure_file_gdb
+
+sliver_module_path = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "Sliver_Consolidator.py",
+)
+sliver_spec = importlib.util.spec_from_file_location(
+    "_project_sliver_consolidator",
+    sliver_module_path,
+)
+if sliver_spec is None or sliver_spec.loader is None:
+    raise ImportError(
+        f"Could not load Sliver_Consolidator.py from {sliver_module_path}"
+    )
+
+sliver_module = importlib.util.module_from_spec(sliver_spec)
+sliver_spec.loader.exec_module(sliver_module)
+try:
+    consolidate_slivers = sliver_module.consolidate_slivers
+except AttributeError as exc:
+    raise ImportError(
+        f"Sliver_Consolidator.py at {sliver_module_path} "
+        "does not define consolidate_slivers."
+    ) from exc
 
 sliver_module_path = os.path.join(
     os.path.dirname(os.path.abspath(__file__)),
@@ -99,6 +126,7 @@ except AttributeError as exc:
 # If a CHA intersect FC has more rows than this, only the first N are
 # written and a banner row points back to the GDB for the full table.
 CHA_REPORT_ROW_LIMIT = 100_000
+# TODO (not implemented): full run ~355k planarized / ~279k overlapping rows exceed this 100k cap, so the xlsx fragment sheets are a partial slice. Options to decide: analyze from the output GDB, raise the limit (fits under Excel's ~1.05M), or aggregate to one row per CHA_Source_ID.
 
 LOG = logging.getLogger(__name__)
 
@@ -178,16 +206,16 @@ def main():
     #             "YYYY-MM-DD"      = filter active; only features
     #                                 added/modified in the window are kept.
     # END_DATE:   "" with a populated START_DATE defaults to today.
-    START_DATE     = ""   # Start of date window (YYYY-MM-DD) or "" for no filter
+    START_DATE     = "2020-01-01"   # Start of date window (YYYY-MM-DD) or "" for no filter
     END_DATE       = ""   # End of date window (YYYY-MM-DD) or "" for today
     EXCLUDE_FEDERAL = True          # Drop federal designation layers (NP, NWA, MBS) from the creation of Land Designations Stack
     FEDERAL_ERASE  = True           # Erase federal land (PMBC fed, IRs, NPs, NWAs) from CHA before intersect, Independent of EXCLUDE_FEDERAL (that one gates designation sources; this one gates CHA geometry).
-    SKIP_DOWNLOAD  = False            # True = skip WFS download (use existing data in GDB)
+    SKIP_DOWNLOAD  = False          # True = skip WFS download (use existing data in GDB)
     SKIP_PREPROCESS = False         # True = skip preprocess + BC boundary (use existing pp layers)
     SKIP_VECTOR    = False          # True = skip vector build (use designations_overlapping/planarized already in GDB)
     SKIP_CLEANUP   = True           # True = keep intermediate feature classes
     RASTER         = False          # True = create raster outputs (requires Spatial Analyst) *Currently untested
-    CHA_FILTER_OUT_WRS = False      # True = full CHA filter (FINAL + BC + exclude species)
+    CHA_FILTER_OUT_WRS = False       # True = full CHA filter (FINAL + BC + exclude species)
                                     # False = minimal CHA filter (FINAL + BC only)
     # =================================================================
 
@@ -432,6 +460,7 @@ def main():
     now = datetime.datetime.now()
     date_suffix = now.strftime("%m_%d")
     planarized_cha_name = f"designations_planarized{dl_suffix}_cha_{date_suffix}"
+    planarized_cha_name = f"designations_planarized{dl_suffix}_cha_{date_suffix}"
 
     cha_result = run_cha_intersection(
         cha_fc=cha_fc,
@@ -439,10 +468,39 @@ def main():
         overlapping_fc=overlapping_fc,
         output_gdb=output_gdb,
         planarized_out_name=planarized_cha_name,
+        planarized_out_name=planarized_cha_name,
         overlapping_out_name=f"designations_overlapping{dl_suffix}_cha_{date_suffix}",
         return_rows=True,
         row_limit=CHA_REPORT_ROW_LIMIT,
     )
+
+    cha_unprot = run_cha_unprotected_summary(
+        cha_fc=cha_fc,
+        designations_fc=planarized_fc,
+        planarized_intersect_fc=cha_result["planarized_intersect"],
+        overlapping_intersect_fc=cha_result["overlapping_intersect"],
+        output_gdb=output_gdb,
+        summary_out_name=f"cha_unprotected_summary{dl_suffix}_{date_suffix}",
+        remainder_out_name=f"cha_prov_unprotected_geom{dl_suffix}_{date_suffix}",
+    )
+
+    # The run_cha_intersection capture ran before run_cha_unprotected_summary
+    # stamped the two per-CHA columns, so the already-captured fragment rows do
+    # not carry them yet. Augment the rows in place (keyed by CHA_Source_ID) so
+    # the xlsx fragment sheets match the stamped GDB tables.
+    for rows_key, names_key in (
+        ("planarized_rows", "planarized_field_names"),
+        ("overlapping_rows", "overlapping_field_names"),
+    ):
+        for row in cha_result.get(rows_key) or []:
+            cid = row["CHA_Source_ID"]
+            row["Prov_Unprotect_Cha_Area"] = cha_unprot["unprot_by_id"].get(cid)
+            row["Fed_Prov_Unprotect_Cha_Pct"] = cha_unprot["pct_by_id"].get(cid)
+        names = cha_result.get(names_key)
+        if names is not None:
+            for col in ("Prov_Unprotect_Cha_Area", "Fed_Prov_Unprotect_Cha_Pct"):
+                if col not in names:
+                    names.append(col)
 
     print("[Step 4/7] CHA intersection and area calculation complete.")
 
@@ -531,6 +589,10 @@ def main():
         "cha_overlapping_field_names": cha_result.get("overlapping_field_names"),
         "cha_overlapping_total_rows": cha_result.get("overlapping_total_rows"),
         "cha_overlapping_truncated": cha_result.get("overlapping_truncated"),
+        # CHA unprotected summary sheet (one row per surviving CHA)
+        "cha_summary_rows": cha_unprot["summary_rows"],
+        "cha_summary_field_names": cha_unprot["summary_field_names"],
+        "cha_summary_total_rows": cha_unprot["summary_total_rows"],
     }
 
     written_report = run_report(

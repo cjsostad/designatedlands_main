@@ -24,6 +24,7 @@ from datetime import date, datetime
 import requests
 from openpyxl import Workbook
 from openpyxl.styles import Font, Alignment, PatternFill, Border, Side
+from openpyxl.comments import Comment
 
 requests.packages.urllib3.disable_warnings()
 
@@ -220,6 +221,7 @@ _DATE_FIELD_STATUS = {
     "UPDATE_DATE": "Updated",
     "PROJECT_ESTABLISHED_DATE": "Newly established",
     "CW_DATE_CREATED": "Newly created",
+    "WHEN_UPDATED": "Updated",
 }
 
 
@@ -477,6 +479,7 @@ def write_report_xlsx(change_rows, excluded_entries, summary, out_path,
     # --- Run metadata ---
     ws3.append(["Run Information"])
     ws3.cell(row=ws3.max_row, column=1).font = subtitle_font
+    # TODO (not implemented): write the run's log filename into this sheet so each report maps to its log (Summary 'Run timestamp' is report-write time, not the log's run-start stamp).
     meta_rows = [
         ("Run timestamp", opts.get("run_timestamp", "")),
     ]
@@ -665,18 +668,6 @@ def write_report_xlsx(change_rows, excluded_entries, summary, out_path,
                                fill_type="solid"),
     }
 
-    def _categorize(fr, og, mr):
-        fr, og, mr = fr.strip().upper(), og.strip().upper(), mr.strip().upper()
-        vals = [fr, og, mr]
-        if all(v == "PROTECTED" for v in vals):
-            return "PPA"
-        if all(v in ("FULL", "HIGH", "PROTECTED") for v in vals):
-            return "Protected Other"
-        if (any(v in ("FULL", "HIGH", "PROTECTED") for v in vals)
-                and any(v in ("NONE", "LOW", "MEDIUM") for v in vals)):
-            return "Exclude 1_2 Activities"
-        return "Managed"
-
     cat_headers = [
         "Process Order", "Designation", "Name",
         "Forest Restriction", "OG Restriction", "Mine Restriction",
@@ -731,32 +722,92 @@ def write_report_xlsx(change_rows, excluded_entries, summary, out_path,
     # ==================== CHA result sheets ====================
     # Non-spatial dumps of the two CHA intersection feature classes so the
     # workbook is a self-contained audit trail of the run's CHA outputs.
+    # 2026-09-21: Client-requested spreadsheet formatting changes applied here.
+    # This section adjusts the CHA Excel output only (drop columns, rename
+    # headers, hide selected columns); it does not modify the underlying
+    # feature classes in the geodatabase.
     def _append_cha_sheet(sheet_name, rows, field_names, total_rows, truncated):
         if not rows or not field_names:
             return
+
+        # Spreadsheet-only field cleanup; does NOT change the source GDB layers
+        drop_cols = {
+            "FID_critical_habitat_area",
+            "COSEWIC_ID",
+            "SARA_Agency",
+            "GridID",
+            "Sensitive_E",
+            "RDoc_Name_E",
+            "RD_Status",
+        }
+        rename_map = {
+            "FID_designations_planarized": "OID_designations_planarized_new",
+            "process_order": "Process Order (OECM)",
+            "designation": "Designation (Highest Protection)",
+            "overlapping_designations": "Additional Overlapping Designations",
+            "MigBird": "Migratory Bird (1=Yes, 2=No)",
+            "Type_E": "CH Type",
+            "CommName_E": "Common Name",
+            "Population_E": "Population",
+        }
+
+        visible_fields = [
+            {"orig": fn, "display": rename_map.get(fn, fn)}
+            for fn in field_names
+            if fn not in drop_cols
+        ]
+
         ws_cha = wb.create_sheet(sheet_name)
-        ws_cha.append(list(field_names))
-        for col_idx in range(1, len(field_names) + 1):
+        ws_cha.append([f["display"] for f in visible_fields])
+
+        # Per-CHA values repeated across fragments; flag headers so users
+        # don't sum these columns in the report.
+        no_sum_cols = {"Prov_Unprotect_Cha_Area", "Fed_Prov_Unprotect_Cha_Pct"}
+        no_sum_note = (
+            "Per-CHA value, repeated across every fragment of this CHA — "
+            "do not sum this column."
+        )
+
+        hidden_field = "OBJECTID"
+        hidden_idx = next(
+            (i for i, f in enumerate(visible_fields, start=1) if f["orig"] == hidden_field),
+            None
+        )
+        if hidden_idx is not None:
+            col_letter = ws_cha.cell(row=1, column=hidden_idx).column_letter
+            ws_cha.column_dimensions[col_letter].hidden = True
+
+        for col_idx in range(1, len(visible_fields) + 1):
             cell = ws_cha.cell(row=1, column=col_idx)
             cell.font = header_font
             cell.fill = header_fill
             cell.alignment = header_align
+            if (sheet_name in ("CHA Planarized", "CHA Overlapping")
+                    and visible_fields[col_idx - 1]["orig"] in no_sum_cols):
+                cell.comment = Comment(no_sum_note, "Pipeline")
+
         for r in rows:
-            ws_cha.append([r.get(fn, "") for fn in field_names])
+            ws_cha.append([
+                r.get(f["orig"], "")
+                for f in visible_fields
+            ])
+
         if truncated:
             ws_cha.append([])
             limit = (pipeline_options or {}).get("cha_report_row_limit", len(rows))
             banner = (
-                f"Showing first {limit:,} of {total_rows:,} rows \u2014 "
+                f"Showing first {limit:,} of {total_rows:,} rows — "
                 f"full table is in the output geodatabase."
             )
             ws_cha.append([banner])
             ws_cha.cell(row=ws_cha.max_row, column=1).font = Font(italic=True, bold=True)
+
         ws_cha.freeze_panes = "A2"
-        for col_idx in range(1, len(field_names) + 1):
+        for col_idx in range(1, len(visible_fields) + 1):
             ws_cha.column_dimensions[
                 ws_cha.cell(row=1, column=col_idx).column_letter
             ].width = 22
+
 
     opts_cha = pipeline_options or {}
     _append_cha_sheet(
@@ -773,6 +824,13 @@ def write_report_xlsx(change_rows, excluded_entries, summary, out_path,
         opts_cha.get("cha_overlapping_total_rows", 0),
         opts_cha.get("cha_overlapping_truncated", False),
     )
+    _append_cha_sheet(
+        "CHA Unprotected Summary",
+        opts_cha.get("cha_summary_rows"),
+        opts_cha.get("cha_summary_field_names"),
+        opts_cha.get("cha_summary_total_rows", 0),
+        False,
+    )
 
     wb.save(out_path)
     return out_path
@@ -781,6 +839,23 @@ def write_report_xlsx(change_rows, excluded_entries, summary, out_path,
 # ---------------------------------------------------------------------------
 # Standalone report
 # ---------------------------------------------------------------------------
+
+def _categorize(fr, og, mr):
+    """Classify a designation by its forest/OG/mine restriction levels.
+
+    Shared by the xlsx "Designation Categories" sheet and the HTML dashboard.
+    """
+    fr, og, mr = fr.strip().upper(), og.strip().upper(), mr.strip().upper()
+    vals = [fr, og, mr]
+    if all(v == "PROTECTED" for v in vals):
+        return "PPA"
+    if all(v in ("FULL", "HIGH", "PROTECTED") for v in vals):
+        return "Protected Other"
+    if (any(v in ("FULL", "HIGH", "PROTECTED") for v in vals)
+            and any(v in ("NONE", "LOW", "MEDIUM") for v in vals)):
+        return "Exclude 1_2 Activities"
+    return "Managed"
+
 
 def _find_csv():
     """Locate sources_designations.csv relative to this script."""
@@ -1043,6 +1118,15 @@ def run_report(start_date, end_date, test_wfs=False, xlsx_path=None,
             source_queries=source_queries,
         )
         print(f"  Report saved to: {written}\n")
+        try:
+            from html_report import write_report_html
+            html_path = os.path.splitext(written)[0] + ".html"
+            write_report_html(change_rows, excluded_info, summary, html_path,
+                              federal_excluded=federal_excluded,
+                              pipeline_options=pipeline_options)
+            print(f"  HTML dashboard saved to: {html_path}")
+        except Exception as exc:
+            print(f"  WARNING: HTML dashboard generation failed: {exc}")
         return written
 
     return None
