@@ -57,14 +57,10 @@ import argparse
 import csv
 import logging
 import importlib.util
-import importlib.util
 import os
 import sys
 import datetime
 import arcpy
-
-# Resolve project modules from the same directory as this script first.
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 # Resolve project modules from the same directory as this script first.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -97,30 +93,6 @@ except AttributeError as exc:
         f"Sliver_Consolidator.py at {sliver_module_path} "
         "does not define consolidate_slivers."
     ) from exc
-
-sliver_module_path = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)),
-    "Sliver_Consolidator.py",
-)
-sliver_spec = importlib.util.spec_from_file_location(
-    "_project_sliver_consolidator",
-    sliver_module_path,
-)
-if sliver_spec is None or sliver_spec.loader is None:
-    raise ImportError(
-        f"Could not load Sliver_Consolidator.py from {sliver_module_path}"
-    )
-
-sliver_module = importlib.util.module_from_spec(sliver_spec)
-sliver_spec.loader.exec_module(sliver_module)
-try:
-    consolidate_slivers = sliver_module.consolidate_slivers
-except AttributeError as exc:
-    raise ImportError(
-        f"Sliver_Consolidator.py at {sliver_module_path} "
-        "does not define consolidate_slivers."
-    ) from exc
-
 
 # Max rows written to each CHA result sheet in the xlsx report.
 # If a CHA intersect FC has more rows than this, only the first N are
@@ -460,14 +432,12 @@ def main():
     now = datetime.datetime.now()
     date_suffix = now.strftime("%m_%d")
     planarized_cha_name = f"designations_planarized{dl_suffix}_cha_{date_suffix}"
-    planarized_cha_name = f"designations_planarized{dl_suffix}_cha_{date_suffix}"
 
     cha_result = run_cha_intersection(
         cha_fc=cha_fc,
         planarized_fc=planarized_fc,
         overlapping_fc=overlapping_fc,
         output_gdb=output_gdb,
-        planarized_out_name=planarized_cha_name,
         planarized_out_name=planarized_cha_name,
         overlapping_out_name=f"designations_overlapping{dl_suffix}_cha_{date_suffix}",
         return_rows=True,
