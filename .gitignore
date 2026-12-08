@@ -57,3 +57,6 @@ Desktop.ini
 *.lock
 .cache/
 .pytest_cache/
+
+.png/
+
